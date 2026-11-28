@@ -101,6 +101,8 @@ var panGain: CGFloat = {
 }()
 
 final class PanState {
+    // デバッグ用: 音の鳴り始めの時刻と、そのときの左右の値
+    var onset: Double = 0, onsetL: Float = 0, onsetR: Float = 0, lastAudible: Double = 0
     var calls = 0; var inPeak: Float = 0; var info = ""
     // 書き込みはメインスレッド、読み出しはIOスレッド。Float単体なので実用上問題なし。
     var left: Float = 1
@@ -278,8 +280,8 @@ func panPositionAnySpace(matching match: (pid_t) -> Bool) -> Float? {
 // MARK: - notification source (which app triggered the notification sound)
 /// 通知音を鳴らしたアプリ(バンドルID)と、その有効期限
 var notificationSource: (bundleID: String, until: Date)?
-/// システム音を要求したプロセス(PID)と、その有効期限
-var requesterSource: (pid: pid_t, until: Date)?
+/// システム音を要求したプロセス(PIDと名前)と、その有効期限
+var requesterSource: (pid: pid_t, name: String, until: Date)?
 
 final class NotificationWatcher {
     var proc: Process?
@@ -315,8 +317,11 @@ final class NotificationWatcher {
         if let r = line.range(of: "inClientPID ") {
             let digits = line[r.upperBound...].prefix(while: { $0.isNumber })
             if let pid = pid_t(digits) {
-                log("sound requested by pid \(pid) \(line[r.upperBound...].dropFirst(digits.count).prefix(20))")
-                DispatchQueue.main.async { requesterSource = (pid, Date().addingTimeInterval(2.5)) }
+                // "(NotificationCent)" のように、かっこの中にプロセス名がある
+                let name = String(line[r.upperBound...].dropFirst(digits.count).dropFirst().prefix(while: { $0 != ")" }))
+                log("sound requested by pid \(pid) (\(name))")
+                // 音が鳴り始める前に間に合うように、次の定期更新を待たずに、すぐ反映する
+                DispatchQueue.main.async { requesterSource = (pid, name, Date().addingTimeInterval(2.5)); updatePan(force: true) }
             }
             return
         }
@@ -325,7 +330,7 @@ final class NotificationWatcher {
         let id = line[r.upperBound...].trimmingCharacters(in: .whitespaces)
         guard !id.isEmpty, !id.contains(" ") else { return }
         log("notification sound from \(id)")
-        DispatchQueue.main.async { notificationSource = (id, Date().addingTimeInterval(2.5)) }
+        DispatchQueue.main.async { notificationSource = (id, Date().addingTimeInterval(2.5)); updatePan(force: true) }
     }
 
     func stop() {
@@ -341,38 +346,51 @@ func setPan(_ st: PanState, _ pan: Float) {
 }
 
 var tickCount = 0
-func updatePan() {
+var loggedOnset: Double = 0
+var lastSystemSource = ""
+/// force: 音の要求を検知した直後の更新。待機中の間引きや、切り替え中の保留をせずに、システム音の位置を合わせる
+func updatePan(force: Bool = false) {
     if noWindows { return }
     // どのタップにも、しばらく音が来ていないときは、3回に1回だけ更新する(待機中のCPU使用を減らすため)
     tickCount += 1
     let now = CFAbsoluteTimeGetCurrent()
     let lastSound = max(sysState.lastSound, appEngines.values.map { $0.state.lastSound }.max() ?? 0)
-    if now - lastSound > 1.5 && tickCount % 3 != 0 { return }
+    if !force && now - lastSound > 1.5 && tickCount % 3 != 0 { return }
     refreshWindows()
     // デスクトップの切り替え中は、ウィンドウがスライドして動くので、パンを動かさない(切り替えが終わるまで、直前の位置のまま)
-    if CFAbsoluteTimeGetCurrent() < transitionUntil { return }
+    let inTransition = CFAbsoluteTimeGetCurrent() < transitionUntil
+    if inTransition && !force { return }
     // --- システム音 ---
     var pan: Float?
-    // 通知音の直後は、通知を出したアプリのウィンドウ位置を基準にする(見えていなければ最前面に戻す)
+    var source = ""
+    // 通知音の直後は、通知を出したアプリのウィンドウ位置を基準にする
     if let src = requesterSource, src.until > Date() {
         // 音を要求したプロセス自身(または、そのアプリ)のウィンドウ
         var pids = [src.pid]
-        if let app = NSRunningApplication(processIdentifier: src.pid), let bid = app.bundleIdentifier {
-            pids += NSRunningApplication.runningApplications(withBundleIdentifier: bid).map { $0.processIdentifier }
-        }
+        // imagent は、メッセージの裏方のプロセス(ウィンドウを持たない)なので、メッセージの位置を使う
+        let bid = src.name == "imagent" ? "com.apple.MobileSMS" : NSRunningApplication(processIdentifier: src.pid)?.bundleIdentifier
+        if let bid { pids += NSRunningApplication.runningApplications(withBundleIdentifier: bid).map { $0.processIdentifier } }
         for pid in pids { if let p = panPosition(forPID: pid) { pan = p; break } }
+        // 他のデスクトップにあるウィンドウも使う。通知センターは、見えないウィンドウを持つので除く
+        if pan == nil, let bid, bid != "com.apple.notificationcenterui" {
+            pan = panPositionAnySpace(matching: { pids.contains($0) })
+        }
+        if pan != nil { source = "requester " + src.name }
     }
     if pan == nil, let src = notificationSource, src.until > Date() {
         for app in NSRunningApplication.runningApplications(withBundleIdentifier: src.bundleID) {
-            if let p = panPositionAnySpace(matching: { $0 == app.processIdentifier }) { pan = p; break }
+            if let p = panPositionAnySpace(matching: { $0 == app.processIdentifier }) { pan = p; source = "notification " + src.bundleID; break }
         }
     }
     if pan == nil, let app = NSWorkspace.shared.frontmostApplication {
         pan = panPosition(forPID: app.processIdentifier)
+        source = "frontmost"
     }
+    if debug, let pan, force || source != lastSystemSource { log(String(format: "pan[system]=%.2f src=%@ at=%.3f", pan, source, CFAbsoluteTimeGetCurrent().truncatingRemainder(dividingBy: 1000))); lastSystemSource = source }
     // 初期位置の分だけずらす(倍率をかけて左右の端に収めた値に足し、もう一度端に収める)
     if let pan { setPan(sysState, max(-1, min(1, pan + panOffset))) }
 
+    if inTransition { return }  // アプリの音は、切り替えが終わるまで動かさない
     // --- アプリの音。タップごとに、そのアプリ自身のウィンドウ位置を基準にする ---
     for (key, e) in appEngines {
         var apan: Float?
@@ -461,6 +479,11 @@ final class TapEngine {
             for i in 0..<frames { framePeak = max(framePeak, abs(l[i * inStride])) }
             state.inPeak = max(state.inPeak, framePeak)
             if framePeak > 0.02 { state.lastSound = CFAbsoluteTimeGetCurrent() }
+            if debug && framePeak > 0.002 {
+                let t = CFAbsoluteTimeGetCurrent()
+                if t - state.lastAudible > 0.3 { state.onset = t; state.onsetL = state.left; state.onsetR = state.right }
+                state.lastAudible = t
+            }
             let gl = state.left, gr = state.right
             var peak: Float = 0
 
@@ -572,6 +595,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if debug {
             Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { _ in log("calls=\(sysState.calls) inPeak=\(sysState.inPeak) \(sysState.info)") }
             Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in
+            if sysState.onset > loggedOnset {
+                loggedOnset = sysState.onset
+                log(String(format: "onset at=%.3f L=%.2f R=%.2f", loggedOnset.truncatingRemainder(dividingBy: 1000), sysState.onsetL, sysState.onsetR))
+            }
             if sysState.peak > 0.001 {
                 log(String(format: "sound peak=%.3f L=%.2f R=%.2f", sysState.peak, sysState.left, sysState.right))
                 sysState.peak = 0
