@@ -1,8 +1,12 @@
 import Cocoa
 import CoreAudio
 import AudioToolbox
+import os
 
 // MARK: - helpers
+/// 失敗と再試行の記録。--debug がなくても残す。
+/// 読み方: log show --last 1h --predicate 'subsystem == "local.systemsoundpan"'
+let tapLog = Logger(subsystem: "local.systemsoundpan", category: "tap")
 let debug = CommandLine.arguments.contains("--debug")
 // 切り分け用(通常は使いません): 機能を1つずつ止めて起動できる
 let noWindows = CommandLine.arguments.contains("--no-windows")   // ウィンドウ位置の取得を止める(パンは中央のまま)
@@ -84,6 +88,13 @@ func browserAudioPlaying() -> Bool {
     browserObjectIDs.contains { (getProp($0, kAudioProcessPropertyIsRunningOutput, UInt32(0)) as UInt32) != 0 }
 }
 
+func defaultOutputName() -> String {
+    let dev: AudioObjectID = getProp(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice, AudioObjectID(0))
+    guard dev != 0 else { return "不明な機器" }
+    let cf: Unmanaged<CFString>? = getProp(dev, kAudioObjectPropertyName, nil as Unmanaged<CFString>?)
+    return (cf?.takeRetainedValue() as String?) ?? "不明な機器"
+}
+
 func defaultOutputUID() -> String? {
     let dev: AudioObjectID = getProp(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice, AudioObjectID(0))
     guard dev != 0 else { return nil }
@@ -104,6 +115,8 @@ final class PanState {
     // デバッグ用: 音の鳴り始めの時刻と、そのときの左右の値
     var onset: Double = 0, onsetL: Float = 0, onsetR: Float = 0, lastAudible: Double = 0
     var calls = 0; var inPeak: Float = 0; var info = ""
+    /// IOProc が呼ばれた回数。動いているかの判定に使う(書き込みはIOスレッド、読み出しはメインスレッド)
+    var ioCalls = 0
     // 書き込みはメインスレッド、読み出しはIOスレッド。Float単体なので実用上問題なし。
     var left: Float = 1
     var right: Float = 1
@@ -416,27 +429,85 @@ func updatePan(force: Bool = false) {
 }
 
 // MARK: - tap engine
+struct TapFailure {
+    var stage: String
+    var status: OSStatus?
+}
+
 final class TapEngine {
     let name: String
     let state: PanState
-    var starting = false
     let queue: DispatchQueue
     init(name: String, state: PanState) { self.name = name; self.state = state; self.queue = DispatchQueue(label: "engine-" + name) }
-    var tapID = AudioObjectID(kAudioObjectUnknown)
-    var aggID = AudioObjectID(kAudioObjectUnknown)
-    var procID: AudioDeviceIOProcID?
+
+    // --- メインスレッドだけで触る ---
+    var starting = false
+    var startingTicks = 0
+    /// 開始に成功して、止めていない
+    var running = false
     var activeObjects: [AudioObjectID] = []
     var activeOutputUID: String?
-    var running: Bool { procID != nil }
+    /// 失敗の回数を数えている対象。出力先かプロセスが変わったら、数え直す
+    var attemptObjects: [AudioObjectID] = []
+    var attemptUID: String?
+    var failures = 0
+    /// 次に試してよい時刻(ProcessInfo.systemUptime)
+    var retryAt: TimeInterval = 0
+    var lastFailure: TapFailure?
+    var failedDevice = ""
+    var hung = false
+    var lastCalls = 0
+    var stalledTicks = 0
+    var healthyTicks = 0
 
-    func start(objects: [AudioObjectID], outputUID: String) -> Bool {
+    func resetBackoff() {
+        failures = 0; retryAt = 0; lastFailure = nil; failedDevice = ""; healthyTicks = 0
+    }
+
+    func recordFailure(_ f: TapFailure) {
+        failures += 1
+        healthyTicks = 0
+        lastFailure = f
+        failedDevice = defaultOutputName()
+        let delay = min(60.0, pow(2.0, Double(min(failures, 10) - 1)))
+        retryAt = ProcessInfo.processInfo.systemUptime + delay
+        let code = f.status.map { String($0) } ?? "-"
+        tapLog.error("\(self.name, privacy: .public): \(f.stage, privacy: .public) status=\(code, privacy: .public) device=\(self.failedDevice, privacy: .public) failures=\(self.failures)")
+        tapLog.notice("\(self.name, privacy: .public): next attempt in \(Int(delay))s")
+        log("\(name): \(f.stage) status=\(code) failures=\(failures) next in \(Int(delay))s")
+    }
+
+    // --- queue の上で触る ---
+    var aggID = AudioObjectID(kAudioObjectUnknown)
+    var procID: AudioDeviceIOProcID?
+    /// タップだけは、queue が Core Audio の呼び出しで止まっていても外から破棄できるように、ロックで守る
+    let tap = OSAllocatedUnfairLock(initialState: AudioObjectID(kAudioObjectUnknown))
+
+    /// タップを破棄して、対象の音のミュートを解く。どのスレッドから呼んでもよい
+    func destroyTap() {
+        let id = tap.withLock { v -> AudioObjectID in let t = v; v = AudioObjectID(kAudioObjectUnknown); return t }
+        guard id != kAudioObjectUnknown else { return }
+        let st = AudioHardwareDestroyProcessTap(id)
+        if st != noErr && st != kAudioHardwareBadObjectError {
+            tapLog.error("\(self.name, privacy: .public): DestroyProcessTap failed status=\(st)")
+            tap.withLock { if $0 == kAudioObjectUnknown { $0 = id } }  // 次の stop() でもう一度試す
+        }
+    }
+
+    /// 破棄しきれずに残っているものがある
+    var hasLeftovers: Bool { tap.withLock { $0 != kAudioObjectUnknown } || aggID != kAudioObjectUnknown }
+
+    func start(objects: [AudioObjectID], outputUID: String) -> TapFailure? {
         let desc = CATapDescription(stereoMixdownOfProcesses: objects)
         desc.uuid = UUID()
         desc.name = "SystemSoundPan-" + name
         desc.muteBehavior = .muted
         desc.isPrivate = true
-        var st = AudioHardwareCreateProcessTap(desc, &tapID)
-        guard st == noErr else { log("CreateProcessTap failed \(st)"); return false }
+        var newTap = AudioObjectID(kAudioObjectUnknown)
+        var st = AudioHardwareCreateProcessTap(desc, &newTap)
+        guard st == noErr else { return TapFailure(stage: "CreateProcessTap", status: st) }
+        let createdTap = newTap
+        tap.withLock { $0 = createdTap }
 
         let dict: [String: Any] = [
             kAudioAggregateDeviceNameKey: "SystemSoundPan",
@@ -448,12 +519,19 @@ final class TapEngine {
             kAudioAggregateDeviceTapListKey: [[kAudioSubTapUIDKey: desc.uuid.uuidString, kAudioSubTapDriftCompensationKey: true]],
         ]
         st = AudioHardwareCreateAggregateDevice(dict as CFDictionary, &aggID)
-        guard st == noErr else { log("CreateAggregate failed \(st)"); stop(); return false }
+        guard st == noErr else { stop(); return TapFailure(stage: "CreateAggregateDevice", status: st) }
+
+        // 出力先が見つからなくても、合成デバイスの作成と開始は成功してしまう。そのままだと、音を消したまま動き続ける
+        var outAddr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams, mScope: kAudioObjectPropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
+        var outSize: UInt32 = 0
+        st = AudioObjectGetPropertyDataSize(aggID, &outAddr, 0, nil, &outSize)
+        guard st == noErr, outSize > 0 else { stop(); return TapFailure(stage: "NoOutput", status: st) }
 
         let state = self.state
         st = AudioDeviceCreateIOProcIDWithBlock(&procID, aggID, nil) { _, inData, _, outData, _ in
             let inList = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inData))
             let outList = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: outData))
+            if outList.count > 0 { state.ioCalls &+= 1 }  // 出力のない呼び出しは、動いているうちに入れない
             // 文字列の組み立ては、音声処理のたびにメモリ確保が起きるので、デバッグ時だけ行う
             if debug { state.calls += 1; state.info = "in=\(inList.count) out=\(outList.count) inCh=\(inList.count > 0 ? inList[0].mNumberChannels : 0) inBytes=\(inList.count > 0 ? inList[0].mDataByteSize : 0)" }
             for b in outList { if let p = b.mData { memset(p, 0, Int(b.mDataByteSize)) } }
@@ -510,27 +588,33 @@ final class TapEngine {
             }
             if peak > state.peak { state.peak = peak }
         }
-        guard st == noErr, let pid = procID else { log("IOProc failed \(st)"); stop(); return false }
+        guard st == noErr, let pid = procID else { stop(); return TapFailure(stage: "CreateIOProc", status: st) }
         st = AudioDeviceStart(aggID, pid)
-        guard st == noErr else { log("DeviceStart failed \(st)"); stop(); return false }
-        activeObjects = objects
-        activeOutputUID = outputUID
+        guard st == noErr else { stop(); return TapFailure(stage: "AudioDeviceStart", status: st) }
+        // 応答待ちのあいだに、監視側がタップを破棄していたら、開始できたことにしない
+        guard tap.withLock({ $0 != kAudioObjectUnknown }) else { stop(); return TapFailure(stage: "Timeout", status: nil) }
         log("started tap on \(objects) -> \(outputUID)")
-        return true
+        return nil
     }
 
     func stop() {
+        // 機器が応答しないと、この後の呼び出しは戻らないことがある。音を消したままにしないよう、タップを最初に破棄する
+        destroyTap()
         if let pid = procID { AudioDeviceStop(aggID, pid); AudioDeviceDestroyIOProcID(aggID, pid); procID = nil }
-        if aggID != kAudioObjectUnknown { AudioHardwareDestroyAggregateDevice(aggID); aggID = AudioObjectID(kAudioObjectUnknown) }
-        if tapID != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tapID); tapID = AudioObjectID(kAudioObjectUnknown) }
-        activeObjects = []
-        activeOutputUID = nil
+        if aggID != kAudioObjectUnknown {
+            let st = AudioHardwareDestroyAggregateDevice(aggID)
+            if st == noErr || st == kAudioHardwareBadObjectError || st == kAudioHardwareBadDeviceError {
+                aggID = AudioObjectID(kAudioObjectUnknown)
+            } else {
+                tapLog.error("\(self.name, privacy: .public): DestroyAggregateDevice failed status=\(st)")
+            }
+        }
     }
 }
 
 // MARK: - app
 /// メニューバーのアイコン: スピーカーの下に左右の矢印(音のパン)。オフのときはスピーカーに斜線
-func makeStatusIcon(enabled: Bool) -> NSImage {
+func makeStatusIcon(enabled: Bool, failing: Bool = false) -> NSImage {
     let size = NSSize(width: 20, height: 18)
     let image = NSImage(size: size, flipped: false) { _ in
         func draw(_ name: String, _ pointSize: CGFloat, _ weight: NSFont.Weight, centerY: CGFloat) {
@@ -539,7 +623,7 @@ func makeStatusIcon(enabled: Bool) -> NSImage {
             let sz = s.size
             s.draw(in: NSRect(x: (size.width - sz.width) / 2, y: centerY - sz.height / 2, width: sz.width, height: sz.height))
         }
-        draw(enabled ? "speaker.wave.2.fill" : "speaker.slash.fill", 9, .semibold, centerY: 12.5)
+        draw(!enabled ? "speaker.slash.fill" : failing ? "exclamationmark.triangle.fill" : "speaker.wave.2.fill", 9, .semibold, centerY: 12.5)
         // 矢印は、小さくてもつぶれないように、線と塗りの三角で直接描く
         NSColor.black.setFill()
         let cy: CGFloat = 3.5
@@ -568,11 +652,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var gainLabel: NSTextField!
     var offsetLabel: NSTextField!
     var extraMenu = NSMenu()
+    var statusLine: NSMenuItem!
+    var statusSeparator: NSMenuItem!
+    var shownStatus: String?
 
     func applicationDidFinishLaunching(_ n: Notification) {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.image = makeStatusIcon(enabled: true)
         let menu = NSMenu()
+        statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        statusLine.isEnabled = false; statusLine.isHidden = true
+        menu.addItem(statusLine)
+        statusSeparator = .separator()
+        statusSeparator.isHidden = true
+        menu.addItem(statusSeparator)
         toggle = NSMenuItem(title: "システム音をウィンドウ位置でパン", action: #selector(toggleEnabled), keyEquivalent: "")
         toggle.target = self; toggle.state = .on
         menu.addItem(toggle)
@@ -617,7 +710,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         enabled.toggle()
         toggle.state = enabled ? .on : .off
         item.button?.image = makeStatusIcon(enabled: enabled)
+        shownStatus = nil
+        for e in [sysEngine] + Array(appEngines.values) { e.resetBackoff() }
         reconcile()
+    }
+
+    /// 失敗が続いているあいだ、メニューとアイコンに出す
+    func updateStatus() {
+        var text: String?
+        let engines = enabled ? [sysEngine] + appEngines.sorted { $0.key < $1.key }.map { $0.value } : []
+        if let e = engines.first(where: { $0.hung || $0.failures >= 2 }), let f = e.lastFailure {
+            switch f.stage {
+            case "Timeout": text = "出力デバイスが応答しません（\(e.failedDevice)）"
+            case "Stalled": text = "出力デバイスの動作が止まっています（\(e.failedDevice)）"
+            case "NoOutput": text = "出力デバイスが見つかりません（\(e.failedDevice)）"
+            case "CreateProcessTap": text = "音声を取得できません（エラー\(f.status ?? 0)）"
+            default: text = "出力デバイスに接続できません（\(e.failedDevice)、エラー\(f.status ?? 0)）"
+            }
+        }
+        guard text != shownStatus else { return }
+        shownStatus = text
+        statusLine.title = text ?? ""
+        statusLine.isHidden = text == nil
+        statusSeparator.isHidden = text == nil
+        item.button?.image = makeStatusIcon(enabled: enabled, failing: text != nil)
+        item.button?.toolTip = text
+        log("status: \(text ?? "ok")")
     }
 
     /// メニューの中に置くスライダー(見出し、左右の端の文字、目盛り)
@@ -775,8 +893,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func reconcile() {
         if noTap { return }
+        defer { updateStatus() }
         guard enabled else {
-            for e in [sysEngine] + Array(appEngines.values) where e.running { e.queue.async { e.stop() } }
+            for e in [sysEngine] + Array(appEngines.values) { shutDown(e) }
             return
         }
         let (sys, groups) = processObjects()
@@ -786,6 +905,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         sync(sysEngine, objs: sys, uid: uid)
         // なくなったグループのタップは止めて捨てる
         for (k, e) in appEngines where groups[k] == nil {
+            if e.starting { DispatchQueue.global().async { e.destroyTap() } }
             e.queue.async { e.stop() }
             appEngines[k] = nil
         }
@@ -796,17 +916,87 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// タップの対象が変わったときだけ、そのタップを作り直す
+    func shutDown(_ e: TapEngine) {
+        guard e.running else { return }
+        e.running = false
+        e.queue.async { e.stop() }
+    }
+
+    /// 1秒ごとに呼ばれる。タップが動いているかを確かめ、対象が変わったときと、失敗後の待ち時間が過ぎたときに作り直す
     func sync(_ e: TapEngine, objs: [AudioObjectID], uid: String?) {
-        guard let uid, !objs.isEmpty else { if e.running { log("\(e.name): target gone"); e.queue.async { e.stop() } }; return }
-        if e.starting { return }
-        if e.running && e.activeObjects == objs && e.activeOutputUID == uid { return }
+        guard let uid, !objs.isEmpty else {
+            if e.running { log("\(e.name): target gone"); shutDown(e) }
+            return
+        }
+        if e.starting {
+            // Core Audio から戻ってこない。ミュートしたタップだけは、別のスレッドから外す
+            e.startingTicks += 1
+            if e.startingTicks >= 15 && !e.hung {
+                e.hung = true
+                e.lastFailure = TapFailure(stage: "Timeout", status: nil)
+                e.failedDevice = defaultOutputName()
+                tapLog.error("\(e.name, privacy: .public): no response from Core Audio for \(e.startingTicks)s, removing tap")
+                DispatchQueue.global().async { e.destroyTap() }
+            }
+            return
+        }
+        let sorted = objs.sorted()
+        if sorted != e.attemptObjects || uid != e.attemptUID {
+            e.attemptObjects = sorted
+            e.attemptUID = uid
+            e.resetBackoff()
+        }
+        if e.running && e.activeObjects == sorted && e.activeOutputUID == uid {
+            // procID があるだけでは、動いているとは限らない。IOProc が呼ばれ続けているかで判断する
+            let calls = e.state.ioCalls
+            if calls != e.lastCalls {
+                e.lastCalls = calls
+                e.stalledTicks = 0
+                if e.failures > 0 {
+                    // 開始できただけでは成功としない(すぐ止まる機器で、作り直しが続くため)。10秒動いたら数え直す
+                    e.healthyTicks += 1
+                    if e.healthyTicks >= 10 {
+                        tapLog.notice("\(e.name, privacy: .public): recovered after \(e.failures) failures")
+                        e.resetBackoff()
+                    }
+                }
+            } else {
+                e.stalledTicks += 1
+                if e.stalledTicks >= 5 {
+                    e.running = false
+                    e.recordFailure(TapFailure(stage: "Stalled", status: nil))
+                    DispatchQueue.global().async { e.destroyTap() }
+                    e.queue.async { e.stop() }
+                }
+            }
+            return
+        }
+        if ProcessInfo.processInfo.systemUptime < e.retryAt {
+            // 待っているあいだ。破棄に失敗したものが残っていれば、片づけを試す
+            e.queue.async { if e.hasLeftovers { e.stop() } }
+            return
+        }
+        e.running = false
         e.starting = true
+        e.startingTicks = 0
         e.queue.async {
             e.stop()
-            let ok = e.start(objects: objs, outputUID: uid)
-            log("\(e.name): start result \(ok)")
-            DispatchQueue.main.async { e.starting = false }
+            let failure = e.start(objects: sorted, outputUID: uid)
+            log("\(e.name): start result \(failure == nil)")
+            DispatchQueue.main.async {
+                e.starting = false
+                e.hung = false
+                if let failure {
+                    e.recordFailure(failure)
+                } else {
+                    e.running = true
+                    e.activeObjects = sorted
+                    e.activeOutputUID = uid
+                    e.lastCalls = e.state.ioCalls
+                    e.stalledTicks = 0
+                    e.healthyTicks = 0
+                }
+            }
         }
     }
 
