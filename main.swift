@@ -117,6 +117,8 @@ final class PanState {
     var calls = 0; var inPeak: Float = 0; var info = ""
     /// IOProc が呼ばれた回数。動いているかの判定に使う(書き込みはIOスレッド、読み出しはメインスレッド)
     var ioCalls = 0
+    /// 音割れ防止の倍率(IOスレッドだけで使う)
+    var limit: Float = 1
     // 書き込みはメインスレッド、読み出しはIOスレッド。Float単体なので実用上問題なし。
     var left: Float = 1
     var right: Float = 1
@@ -353,9 +355,21 @@ final class NotificationWatcher {
     }
 }
 
+/// パン(-1...1)から左右の倍率を求める。左²+右² をいつも 2 にして、振っても聞こえる音量が変わらないようにする
+/// (中央は左右とも1.0。端まで振ると、片側が0、反対側が√2=約+3dB)
+func panGains(_ pan: Float) -> (left: Float, right: Float) {
+    let p = max(-1, min(1, pan))
+    return ((1 - p).squareRoot(), (1 + p).squareRoot())
+}
+
+/// 音割れ防止の倍率。need は、左右の倍率をかけた後の最大値。1.0を超えるぶんは、すぐに下げ、ゆっくり戻す
+func nextLimit(_ current: Float, need: Float) -> Float {
+    let target: Float = need > 1 ? 1 / need : 1
+    return min(target, current + 0.003)
+}
+
 func setPan(_ st: PanState, _ pan: Float) {
-    st.left = min(1, 1 - pan)
-    st.right = min(1, 1 + pan)
+    (st.left, st.right) = panGains(pan)
 }
 
 var tickCount = 0
@@ -553,8 +567,9 @@ final class TapEngine {
                 frames = Int(b0.mDataByteSize) / 4
             }
             guard let l = inL, let r = inR else { return }
-            var framePeak: Float = 0
-            for i in 0..<frames { framePeak = max(framePeak, abs(l[i * inStride])) }
+            var peakL: Float = 0, peakR: Float = 0
+            for i in 0..<frames { peakL = max(peakL, abs(l[i * inStride])); peakR = max(peakR, abs(r[i * inStride])) }
+            let framePeak = max(peakL, peakR)
             state.inPeak = max(state.inPeak, framePeak)
             if framePeak > 0.02 { state.lastSound = CFAbsoluteTimeGetCurrent() }
             if debug && framePeak > 0.002 {
@@ -562,7 +577,10 @@ final class TapEngine {
                 if t - state.lastAudible > 0.3 { state.onset = t; state.onsetL = state.left; state.onsetR = state.right }
                 state.lastAudible = t
             }
-            let gl = state.left, gr = state.right
+            // 左右に同じ比率をかけるので、定位は変わらない
+            let panL = state.left, panR = state.right
+            state.limit = nextLimit(state.limit, need: max(peakL * panL, peakR * panR))
+            let gl = panL * state.limit, gr = panR * state.limit
             var peak: Float = 0
 
             let o0 = outList[0]
